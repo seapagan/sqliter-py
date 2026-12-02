@@ -2,6 +2,7 @@
 # ruff: noqa: C405  # Allow set([...]) syntax in tests to verify we both handle both forms
 
 import pickle
+from datetime import datetime, timezone
 from typing import Any, ClassVar
 
 import pytest
@@ -564,4 +565,55 @@ class TestComplexTypes:
         loaded = db.get(NestedTupleModel, saved.pk)
         assert loaded is not None
         assert loaded.complex_tuple == new_nested_tuple
+        db.close()
+
+    def test_optional_complex_and_partial_select(self, tmp_path: str) -> None:
+        """Round-trip nullable container/datetime fields and partial selects."""
+
+        class OptionalComplexModel(BaseDBModel):
+            label: str
+            tags: list[str] | None = None
+            metadata: dict[str, int] | None = None
+            scheduled_at: datetime | None = None
+
+        event_dt = datetime(2025, 6, 15, 14, 30, tzinfo=timezone.utc)
+        db = SqliterDB(
+            f"{tmp_path}/test_opt_complex.db", return_local_time=False
+        )
+        db.create_table(OptionalComplexModel)
+
+        with_vals = db.insert(
+            OptionalComplexModel(
+                label="populated",
+                tags=["python", "sqlite"],
+                metadata={"retries": 3},
+                scheduled_at=event_dt,
+            )
+        )
+        empty_vals = db.insert(OptionalComplexModel(label="empty"))
+
+        loaded = db.get(OptionalComplexModel, with_vals.pk)
+        assert loaded is not None
+        assert loaded.tags == ["python", "sqlite"]
+        assert loaded.metadata == {"retries": 3}
+        assert loaded.scheduled_at == event_dt
+
+        loaded_empty = db.get(OptionalComplexModel, empty_vals.pk)
+        assert loaded_empty is not None
+        assert loaded_empty.tags is None
+        assert loaded_empty.metadata is None
+        assert loaded_empty.scheduled_at is None
+
+        partial_rows = (
+            db.select(OptionalComplexModel)
+            .fields(["label", "tags", "scheduled_at"])
+            .order("pk")
+            .fetch_all()
+        )
+        expected_count = 2
+        assert len(partial_rows) == expected_count
+        assert partial_rows[0].tags == ["python", "sqlite"]
+        assert partial_rows[0].scheduled_at == event_dt
+        assert partial_rows[1].tags is None
+        assert partial_rows[1].scheduled_at is None
         db.close()
