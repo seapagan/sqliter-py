@@ -23,7 +23,7 @@ from typing import (
     get_origin,
 )
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, ValidationError
 from typing_extensions import Self
 
 from sqliter.helpers import (
@@ -110,21 +110,11 @@ class BaseDBModel(BaseModel):
             ):  # Direct check for None values here
                 converted_obj[field_name] = None
             else:
-                origin = get_origin(field_type)
-                if origin in (Union, types.UnionType):
-                    args = get_args(field_type)
-                    for arg in args:
-                        try:
-                            # Try converting the value to the type
-                            converted_obj[field_name] = arg(value)
-                            break
-                        except (ValueError, TypeError):
-                            pass
-                    else:
-                        converted_obj[field_name] = value
-                else:
-                    converted_obj[field_name] = field_type(value)
-
+                try:
+                    adapter: TypeAdapter[object] = TypeAdapter(field_type)
+                    converted_obj[field_name] = adapter.validate_python(value)
+                except ValidationError:
+                    converted_obj[field_name] = value
         return cast("Self", cls.model_construct(**converted_obj))
 
     @classmethod
@@ -233,21 +223,28 @@ class BaseDBModel(BaseModel):
             return value
 
         field_type = field_info.annotation
+        origin = get_origin(field_type)
+        candidates = (
+            [arg for arg in get_args(field_type) if arg is not type(None)]
+            if origin in (Union, types.UnionType)
+            else [field_type]
+        )
 
-        if (
-            isinstance(field_type, type)
-            and issubclass(field_type, (datetime.datetime, datetime.date))
-            and isinstance(value, int)
+        if isinstance(value, int):
+            for candidate in candidates:
+                if isinstance(candidate, type) and issubclass(
+                    candidate, (datetime.datetime, datetime.date)
+                ):
+                    return from_unix_timestamp(
+                        value, candidate, localize=return_local_time
+                    )
+
+        if isinstance(value, bytes) and any(
+            (get_origin(candidate) or candidate) in (list, dict, set, tuple)
+            for candidate in candidates
         ):
-            return from_unix_timestamp(
-                value, field_type, localize=return_local_time
-            )
-
-        origin_type = get_origin(field_type) or field_type
-        if origin_type in (list, dict, set, tuple) and isinstance(value, bytes):
             try:
                 return pickle.loads(value)
             except pickle.UnpicklingError:
                 return value
-
         return value
